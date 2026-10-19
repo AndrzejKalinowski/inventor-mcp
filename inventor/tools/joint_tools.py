@@ -199,6 +199,24 @@ def _containing_occurrence(entity):
     return None
 
 
+def _top_level_occurrences(*entities) -> list:
+    """Entity'lerin en ust seviye occurrence'lari (tekrarsiz).
+
+    Ic ice bir parcaya joint eklendiginde Inventor parcayi degil, onu iceren en ust
+    seviye alt montaj occurrence'ini tasir; kayma bu yuzden orada olculur ve geri
+    alma da sadece orada yapilir (proxy'nin Transformation'ini yazmak alt montaji degistirir).
+    """
+    result = []
+    for entity in entities:
+        occ = _containing_occurrence(entity)
+        if occ is None:
+            continue
+        top = occ.OccurrencePath.Item(1)
+        if all(top.Name != r.Name for r in result):
+            result.append(top)
+    return result
+
+
 def _snapshot(occurrences) -> list:
     return [(occ, occ.Transformation) for occ in occurrences if occ is not None]
 
@@ -249,7 +267,7 @@ def _add_joint(
         document.Update()
         return j, None
 
-    snap = _snapshot([_containing_occurrence(ent1), _containing_occurrence(ent2)])
+    snap = _snapshot(_top_level_occurrences(ent1, ent2))
     attempts = 0
 
     def attempt(k, fa, fo, **kwargs):
@@ -282,7 +300,7 @@ def _add_joint(
             j.Name = name
         return finish(j, kind, flip_alignment, flip_origin, res)
 
-    best = (res[0], res[1], flip_alignment, flip_origin)
+    tried = [(res[0], res[1], flip_alignment, flip_origin)]
     j.Delete()
     _restore(snap)
     for fa, fo in _FLIP_COMBOS:
@@ -293,30 +311,34 @@ def _add_joint(
             if name:
                 j.Name = name
             return finish(j, "rigid", fa, fo, res)
-        best = min(best, (res[0], res[1], fa, fo))
+        tried.append((res[0], res[1], fa, fo))
         j.Delete()
         _restore(snap)
+    tried.sort()
 
-    _, _, bfa, bfo = best
-    if best[0] <= _POS_TOL_MM:
-        # Sadece eksen etrafinda aci farki kaldi: rotational joint'i dogru aciya sur.
-        j, res = attempt("rotational", bfa, bfo)
+    # Kalan fark joint ekseni etrafinda bir aci olabilir: rotational joint'i +/- o aciya
+    # surup tam kontrol et. Eksen occurrence orijininden gecmiyorsa (orn. alt montajlar)
+    # bu aci orijini de kaydirir; bu yuzden konum farkina bakarak elemiyor, flip
+    # kombinasyonlarini en az kaydirandan baslayarak deniyoruz. Gercek bir eksen
+    # kaymasinda hicbiri tutmaz ve en iyi rigid kombinasyon kalir.
+    for _, _, fa, fo in tried:
+        j, res = attempt("rotational", fa, fo)
         found = None
-        if res[0] <= _POS_TOL_MM:
-            for a in (res[1], -res[1]):
-                j.Definition.AngularPosition.Value = deg_to_rad(a)
-                document.Update()
-                if _residual(snap)[2]:
-                    found = a
-                    break
+        for a in (res[1], -res[1]):
+            j.Definition.AngularPosition.Value = deg_to_rad(a)
+            document.Update()
+            if _residual(snap)[2]:
+                found = a
+                break
         j.Delete()
         _restore(snap)
         if found is not None:
-            j, res = attempt("rotational", bfa, bfo, angle_limits_deg=[found, found], angle_position_deg=found)
+            j, res = attempt("rotational", fa, fo, angle_limits_deg=[found, found], angle_position_deg=found)
             j.Name = f"{name or j.Name}_locked"
-            return finish(j, "rotational", bfa, bfo, res, fallback="rotational_locked", locked_angle=found)
+            return finish(j, "rotational", fa, fo, res, fallback="rotational_locked", locked_angle=found)
 
     # Konum korunamadi: en az kaydiran rigid kombinasyonu birak ve kalan hatayi raporla.
+    _, _, bfa, bfo = tried[0]
     j, res = attempt("rigid", bfa, bfo)
     if name:
         j.Name = name
@@ -421,6 +443,9 @@ def register(mcp):
         entity_one/entity_two: `inventor_assembly_list_occurrence_edges` / `_faces` ile
         alinan entity_id'ler (dairesel/dogrusal kenar, silindirik/konik/duzlemsel yuz).
         Bu oturumda listelenmemis id'ler de occurrence govdesinden yeniden cozulur.
+        Alt montaj icindeki parcalar '/' yollu id'lerle kullanilabilir (orn.
+        'alt_montaj_1/parca_2' icin listelenen id'ler); bu durumda Inventor en ust
+        seviye alt montaj occurrence'ini tasir ve preserve_position kaymayi orada olcer.
         Inventor entity_one'in occurrence'ini entity_two'ya tasir: hareketli parcayi
         entity_one, sabit (grounded) parcayi entity_two olarak verin.
         point_one/point_two: joint orijini - 'start', 'mid', 'end', 'center'. Kenarlarda

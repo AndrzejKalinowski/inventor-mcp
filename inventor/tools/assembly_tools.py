@@ -36,9 +36,53 @@ def _resolve_occurrence(comp_def, ref: str):
         raise LookupError(f"'{ref}' adli occurrence bulunamadi.")
 
 
+def _sub_occurrences(occ) -> list:
+    subs = occ.SubOccurrences
+    return [subs.Item(i) for i in range(1, subs.Count + 1)]
+
+
+def resolve_occurrence_path(comp_def, path: str):
+    """'alt_montaj/parca' gibi '/' ile ayrilmis bir yolu occurrence'a cevirir.
+
+    Alt seviyeler (SubOccurrences) zaten ust montaj baglaminda proxy'dir; yuzleri,
+    kenarlari ve Transformation'i dogrudan ust montaj uzayindadir. SubOccurrences
+    (ComponentOccurrencesEnumerator) ItemByName sunmadigi ve Item sadece tamsayi
+    aldigi icin cocuklar ada gore taranir.
+    """
+    try:
+        return comp_def.Occurrences.ItemByName(path)  # adinda '/' olan en ust seviye occurrence
+    except pywintypes.com_error:
+        pass
+    parts = path.split("/")
+    occ = _resolve_occurrence(comp_def, parts[0])
+    for depth, name in enumerate(parts[1:], start=1):
+        children = _sub_occurrences(occ)
+        match = next((c for c in children if c.Name == name), None)
+        if match is None:
+            raise LookupError(
+                f"'{'/'.join(parts[:depth])}' altinda '{name}' bulunamadi. "
+                f"Alt occurrence'lar: {', '.join(c.Name for c in children) or '(yok)'}."
+            )
+        occ = match
+    return occ
+
+
+def _occurrence_body(occ, path: str):
+    """Occurrence'in ilk govdesi; alt montajlarda alt occurrence adlarini listeleyen hata verir."""
+    if occ.DefinitionDocumentType == constants.kAssemblyDocumentObject or occ.SurfaceBodies.Count == 0:
+        names = [c.Name for c in _sub_occurrences(occ)]
+        hint = f" Orn. '{path}/{names[0]}'." if names else ""
+        raise LookupError(
+            f"'{path}' bir alt montaj (veya govdesi yok); yuz/kenar icin icindeki bir parcayi "
+            f"'/' ile belirtin.{hint} Alt occurrence'lar: {', '.join(names) or '(yok)'}."
+        )
+    return occ.SurfaceBodies.Item(1)
+
+
 # inventor_assembly_list_occurrence_faces/_edges'in urettigi id bicimi:
-# "<dokuman>:_asm_<occurrence>_faces:face<n>" (n, 0'dan baslayan yuz/kenar sirasi).
-_ASM_ENTITY_ID = re.compile(r"^(?P<doc>.+?):_asm_(?P<occ>.+)_(?P<group>faces|edges):(?:face|edge)(?P<idx>\d+)$")
+# "<dokuman>:_asm_<occurrence yolu>_faces:face<n>" (n, 0'dan baslayan yuz/kenar sirasi).
+# Occurrence yolu '/', bosluk ve ASCII disi karakterler icerebilir.
+_ASM_ENTITY_ID = re.compile(r"^(?P<doc>.+?):_asm_(?P<occ>.+)_(?P<group>faces|edges):(?:face|edge)(?P<idx>[0-9]+)$")
 
 
 def occurrence_entity_id(document, occurrence: str, kind: str, index: int) -> str:
@@ -61,7 +105,7 @@ def resolve_entity(document, comp_def, entity_id: str):
                 f"Bilinmeyen entity_id: '{entity_id}'. Once 'inventor_assembly_list_occurrence_faces' "
                 f"veya '_edges' ile '{document.DisplayName}' dokumaninda listeleyin."
             )
-    body = _resolve_occurrence(comp_def, m["occ"]).SurfaceBodies.Item(1)
+    body = _occurrence_body(resolve_occurrence_path(comp_def, m["occ"]), m["occ"])
     items = body.Faces if m["group"] == "faces" else body.Edges
     idx = int(m["idx"]) + 1
     if idx > items.Count:
@@ -130,12 +174,25 @@ def register(mcp):
 
     @mcp.tool()
     @inventor_tool
-    async def inventor_assembly_list_occurrences(doc: str | None = None) -> list[dict]:
-        """Montajdaki en ust seviye occurrence'lari (yerlestirilmis parca/alt-montajlar) listeler."""
+    async def inventor_assembly_list_occurrences(parent: str | None = None, doc: str | None = None) -> list[dict]:
+        """Montajdaki en ust seviye occurrence'lari (yerlestirilmis parca/alt-montajlar) listeler.
+
+        parent: verilirse o alt montajin cocuklarini listeler ('/' ile ic ice yol olabilir,
+        orn. 'alt_montaj_1/ic_montaj_2'). Cocuklarin 'path' alani diger araclara
+        (list_occurrence_faces/_edges, get_occurrence) dogrudan verilebilir; konumlar ust
+        montaj uzayindadir.
+        """
         app = get_app()
         document = get_document(app, doc)
         comp_def = get_assembly_component_def(document)
-        return [_occurrence_summary(comp_def.Occurrences.Item(i)) for i in range(1, comp_def.Occurrences.Count + 1)]
+        if parent is None:
+            return [_occurrence_summary(comp_def.Occurrences.Item(i)) for i in range(1, comp_def.Occurrences.Count + 1)]
+        result = []
+        for child in _sub_occurrences(resolve_occurrence_path(comp_def, parent)):
+            entry = _occurrence_summary(child)
+            entry["path"] = f"{parent}/{child.Name}"
+            result.append(entry)
+        return result
 
     @mcp.tool()
     @inventor_tool
@@ -146,11 +203,13 @@ def register(mcp):
         occurrence'in X/Y/Z eksenlerinin montaj uzayindaki yonleridir.
         Tum listeyi cekmeden tek parcayi kontrol etmek icin `inventor_assembly_list_occurrences`
         yerine kullanilabilir.
+        name: occurrence adi veya alt montaj icindeki parca icin '/' ile yol
+        (orn. 'alt_montaj_1/parca_2'); ic ice parcalarin konumu ust montaj uzayindadir.
         """
         app = get_app()
         document = get_document(app, doc)
         comp_def = get_assembly_component_def(document)
-        occ = _resolve_occurrence(comp_def, name)
+        occ = resolve_occurrence_path(comp_def, name)
         entry = _occurrence_summary(occ)
         m = occ.Transformation
         entry["rotation"] = [[m.Cell(r, c) for c in range(1, 4)] for r in range(1, 4)]
@@ -207,12 +266,14 @@ def register(mcp):
         Donen entity_id'ler `inventor_assembly_add_constraint` ve
         `inventor_assembly_add_joint` icin kullanilabilir. Silindirik yuzeyler icin
         eksen uzerindeki base_point_mm, ayni yaricapli delikleri ayirt etmeye yarar.
+        occurrence: occurrence adi veya alt montaj icindeki parca icin '/' ile yol
+        (orn. 'alt_montaj_1/parca_2'). Alt montajin kendisi verilirse cocuklarini
+        listeleyen bir hata doner.
         """
         app = get_app()
         document = get_document(app, doc)
         comp_def = get_assembly_component_def(document)
-        occ = _resolve_occurrence(comp_def, occurrence)
-        body = occ.SurfaceBodies.Item(1)
+        body = _occurrence_body(resolve_occurrence_path(comp_def, occurrence), occurrence)
 
         group = f"_asm_{occurrence}_faces"
         registry.clear_sketch(document.DisplayName, group)
@@ -234,12 +295,14 @@ def register(mcp):
         Donen entity_id'ler pattern araclarinda eksen/kenar referansi olarak ve
         `inventor_assembly_add_joint` / `inventor_assembly_add_constraint` icin
         kullanilabilir.
+        occurrence: occurrence adi veya alt montaj icindeki parca icin '/' ile yol
+        (orn. 'alt_montaj_1/parca_2'). Alt montajin kendisi verilirse cocuklarini
+        listeleyen bir hata doner.
         """
         app = get_app()
         document = get_document(app, doc)
         comp_def = get_assembly_component_def(document)
-        occ = _resolve_occurrence(comp_def, occurrence)
-        body = occ.SurfaceBodies.Item(1)
+        body = _occurrence_body(resolve_occurrence_path(comp_def, occurrence), occurrence)
 
         group = f"_asm_{occurrence}_edges"
         registry.clear_sketch(document.DisplayName, group)
