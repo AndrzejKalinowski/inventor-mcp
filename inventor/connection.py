@@ -25,6 +25,9 @@ TYPELIB_GUID = "{D98A091D-3A0F-4C3E-B36E-61F62068D488}"
 
 AUTOLAUNCH_ENV = "INVENTOR_MCP_AUTOLAUNCH"
 
+# GetActiveObject: nesne Running Object Table'da yok (Inventor calismiyor).
+_MK_E_UNAVAILABLE = -2147221021  # 0x800401E3
+
 _app = None
 
 
@@ -70,13 +73,26 @@ def get_app():
         pass  # zaten bu thread'de initialize edilmis (S_FALSE)
 
     try:
-        running = win32com.client.GetActiveObject(PROG_ID)
-    except pywintypes.com_error:
+        # win32com.client.GetActiveObject KULLANILMIYOR: sonucu coclass CLSID'i ile
+        # sarar ve gen_py'nin talebe gore urettigi '_Application' coclass sinifinda
+        # default_interface olmadigi icin KeyError: '_dispobj_' verir. Ham IDispatch'i
+        # alip EnsureDispatch'e veriyoruz; o, sinifi calisma zamani tip bilgisinden
+        # ('Application' arayuzu) cozer.
+        running = pythoncom.GetActiveObject(pywintypes.IID(PROG_ID)).QueryInterface(pythoncom.IID_IDispatch)
+    except pywintypes.com_error as e:
+        if e.hresult != _MK_E_UNAVAILABLE:
+            raise
         running = None
 
     if running is not None:
-        # Early-bound proxy (CastTo ve constants icin) - EnsureDispatch mevcut nesneyi sarar.
-        app = win32com.client.gencache.EnsureDispatch(running)
+        # Early-bound proxy (CastTo ve constants icin).
+        try:
+            app = win32com.client.gencache.EnsureDispatch(running)
+        except (AttributeError, KeyError) as e:
+            raise LookupError(
+                f"Inventor is running but its COM proxy could not be created ({type(e).__name__}: {e}). "
+                "The win32com gen_py cache may be stale - delete it and try again."
+            ) from None
     elif _autolaunch_enabled():
         # Inventor.Application COM sunucusu single-use'tir: ProgID uzerinden
         # istek yapildiginda calisan instance yoksa yenisini baslatir.
