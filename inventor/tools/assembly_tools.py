@@ -113,6 +113,37 @@ def resolve_entity(document, comp_def, entity_id: str):
     return items.Item(idx)
 
 
+# Model tarayici panosunun dil bagimsiz ic adi ('Model' gorunen adi yerellestirilebilir).
+_MODEL_PANE = "AmBrowserArrangement"
+
+
+def _model_browser_pane(document):
+    panes = CastTo(document, "AssemblyDocument").BrowserPanes
+    for i in range(1, panes.Count + 1):
+        pane = panes.Item(i)
+        if pane.InternalName == _MODEL_PANE:
+            return pane
+    return panes.ActivePane
+
+
+def _top_level_folders(pane) -> list:
+    folders = pane.TopNode.BrowserFolders
+    return [folders.Item(i) for i in range(1, folders.Count + 1)]
+
+
+def _folder_contents(folder) -> list[str]:
+    """Klasordeki dugumlerin adlari (occurrence ise occurrence adi, degilse dugum etiketi)."""
+    nodes = folder.BrowserNode.BrowserNodes
+    names = []
+    for i in range(1, nodes.Count + 1):
+        node = nodes.Item(i)
+        try:
+            names.append(node.NativeObject.Name)
+        except (pywintypes.com_error, AttributeError):
+            names.append(node.BrowserNodeDefinition.Label)
+    return names
+
+
 def _object_collection(app, items):
     coll = app.TransientObjects.CreateObjectCollection()
     for item in items:
@@ -257,6 +288,86 @@ def register(mcp):
         name = occ.Name
         occ.Delete()
         return {"deleted": name}
+
+    @mcp.tool()
+    @inventor_tool
+    async def inventor_assembly_create_browser_folder(
+        folder_name: str,
+        occurrences: list[str] | None = None,
+        name_filter: str | None = None,
+        dry_run: bool = False,
+        doc: str | None = None,
+    ) -> dict:
+        """Model tarayicisinda en ust seviye occurrence'lari bir klasore toplar.
+
+        occurrences: occurrence adlari VEYA name_filter: en ust seviye occurrence adlariyla
+        eslesen regex (buyuk/kucuk harf duyarsiz) - tam olarak biri verilmeli.
+        Ayni adda klasor zaten varsa yenisi olusturulmaz, dugumler ona eklenir. Zaten bir
+        klasorde (veya montaj dugumunun dogrudan altinda olmayan, orn. bir pattern icinde)
+        olan occurrence'lar atlanir ve 'skipped' altinda nedeniyle raporlanir.
+        dry_run=True: hicbir sey degistirmeden eklenecek ('added') ve atlanacak listeyi dondurur.
+        """
+        if (occurrences is None) == (name_filter is None):
+            raise LookupError("occurrences veya name_filter'dan tam olarak biri verilmeli.")
+        app = get_app()
+        document = get_document(app, doc)
+        comp_def = get_assembly_component_def(document)
+
+        if name_filter is not None:
+            try:
+                pattern = re.compile(name_filter, re.IGNORECASE)
+            except re.error as e:
+                raise LookupError(f"Gecersiz name_filter: '{name_filter}' ({e}).")
+            all_occs = comp_def.Occurrences
+            targets = [all_occs.Item(i) for i in range(1, all_occs.Count + 1) if pattern.search(all_occs.Item(i).Name)]
+        else:
+            targets = [_resolve_occurrence(comp_def, ref) for ref in occurrences]
+
+        pane = _model_browser_pane(document)
+        top_path = pane.TopNode.FullPath
+        folders = _top_level_folders(pane)
+        folder_names = {f.Name for f in folders}
+        existing = next((f for f in folders if f.Name == folder_name), None)
+
+        to_add, skipped = [], []
+        for occ in targets:
+            node = pane.GetBrowserNodeFromObject(occ)
+            parent = node.Parent
+            if parent.FullPath != top_path:
+                label = parent.BrowserNodeDefinition.Label
+                reason = f"already in folder '{label}'" if label in folder_names else f"not a top-level browser node (under '{label}')"
+                skipped.append({"occurrence": occ.Name, "reason": reason})
+                continue
+            to_add.append((occ.Name, node))
+
+        if not dry_run and to_add:
+            if existing is not None:
+                # TargetNode verilmezse Add klasorun basina ekler; sona eklemek icin son dugumden sonra.
+                for _, node in to_add:
+                    kids = existing.BrowserNode.BrowserNodes
+                    if kids.Count:
+                        existing.Add(node, kids.Item(kids.Count), False)
+                    else:
+                        existing.Add(node)
+            else:
+                pane.AddBrowserFolder(folder_name, _object_collection(app, [node for _, node in to_add]))
+        return {
+            "folder": folder_name,
+            "folder_existed": existing is not None,
+            "dry_run": dry_run,
+            "added": [name for name, _ in to_add],
+            "skipped": skipped,
+        }
+
+    @mcp.tool()
+    @inventor_tool
+    async def inventor_assembly_list_browser_folders(doc: str | None = None) -> list[dict]:
+        """Model tarayicisindaki en ust seviye klasorleri ve iceriklerini (occurrence adlari) listeler."""
+        app = get_app()
+        document = get_document(app, doc)
+        get_assembly_component_def(document)  # sadece montaj dokumanlari
+        pane = _model_browser_pane(document)
+        return [{"name": f.Name, "occurrences": _folder_contents(f)} for f in _top_level_folders(pane)]
 
     @mcp.tool()
     @inventor_tool
