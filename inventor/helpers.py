@@ -1,7 +1,10 @@
 """Ortak yardimcilar: dokuman/sketch/feature lookup, hata sarmalama, transient geometry."""
 
 import functools
+import json
+import os
 import threading
+import time
 
 import pywintypes
 from win32com.client import CastTo, constants
@@ -43,18 +46,58 @@ def format_com_error(e: pywintypes.com_error) -> str:
     return f"Inventor COM hatasi 0x{hresult & 0xFFFFFFFF:08X}: {msg}{detail}"
 
 
+_TRACE_PATH = os.environ.get("INVENTOR_MCP_TRACE")  # JSONL dosya yolu; bossa kayit yok
+
+
+def _trace(tool: str, kwargs: dict, ok: bool, payload, started: float) -> None:
+    """Her tool cagrisini (egitim verisi / hata analizi icin) JSONL'e yazar."""
+    if not _TRACE_PATH:
+        return
+    try:
+        text = json.dumps(payload, ensure_ascii=False, default=str)
+        rec = {
+            "ts": time.time(),
+            "session": os.environ.get("INVENTOR_MCP_SESSION", ""),
+            "tool": tool,
+            # Buyuk argumanlar (orn. inventor_run_script betikleri) logu sisirmesin.
+            "args": {
+                k: (v[:2000] + f"...<{len(v)} karakter>" if isinstance(v, str) and len(v) > 2000 else v)
+                for k, v in kwargs.items()
+            },
+            "ok": ok,
+            "result": text[:4000],
+            "ms": round((time.time() - started) * 1000, 1),
+        }
+        with open(_TRACE_PATH, "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, ensure_ascii=False, default=str) + "\n")
+    except Exception:
+        pass  # kayit hatasi asla tool'u bozmamali
+
+
 def inventor_tool(func):
-    """COM ve lookup hatalarini okunabilir RuntimeError'a ceviren decorator."""
+    """COM ve lookup hatalarini okunabilir RuntimeError'a ceviren decorator.
+
+    INVENTOR_MCP_TRACE ortam degiskeni tanimliysa her cagri JSONL olarak kaydedilir.
+    """
 
     @functools.wraps(func)
     async def wrapper(*args, **kwargs):
+        started = time.time()
         with _com_lock:
             try:
-                return await func(*args, **kwargs)
+                result = await func(*args, **kwargs)
             except pywintypes.com_error as e:
-                raise RuntimeError(format_com_error(e)) from None
-            except LookupError as e:
+                msg = format_com_error(e)
+                _trace(func.__name__, kwargs, False, msg, started)
+                raise RuntimeError(msg) from None
+            except (LookupError, ValueError) as e:
+                _trace(func.__name__, kwargs, False, str(e), started)
                 raise RuntimeError(str(e)) from None
+            except Exception as e:
+                _trace(func.__name__, kwargs, False, f"{type(e).__name__}: {e}", started)
+                raise
+            _trace(func.__name__, kwargs, True, result, started)
+            return result
 
     return wrapper
 
@@ -131,6 +174,104 @@ def get_sketch(doc, name: str):
         if sk.Name == name:
             return sk
     raise LookupError(f"'{name}' adli sketch bulunamadi.")
+
+
+def has_member(obj, name: str) -> bool:
+    """COM nesneleri icin guvenli hasattr.
+
+    Python'un hasattr'i sadece AttributeError'u yakalar; dinamik (late-bound) bir
+    Inventor nesnesinde olmayan bir uyeye erismek ise pywintypes.com_error
+    ('Member not found', 0x80020003) firlatir ve hasattr bunu disari tasir."""
+    try:
+        getattr(obj, name)
+        return True
+    except (AttributeError, pywintypes.com_error):
+        return False
+
+
+def health_label(status) -> str:
+    """HealthStatusEnum degerini okunur ada cevirir (orn. 11780 -> 'in_error')."""
+    import re
+
+    for d in constants.__dicts__:
+        for n, v in d.items():
+            if v == status and n.startswith("k") and n.endswith("Health"):
+                return re.sub(r"(?<!^)(?=[A-Z])", "_", n[1:-6]).lower()
+    return str(status)
+
+
+_OK_HEALTH = ("kUpToDateHealth", "kSuppressedHealth", "kBeyondStopNodeHealth", "kNewlyAddedHealth")
+
+
+def feature_is_healthy(document, feature) -> bool:
+    """Dokumani gunceller ve feature'in Inventor tarafindan saglikli kabul edilip
+    edilmedigini dondurur. HealthStatus okunamayan nesnelerde True kabul edilir."""
+    try:
+        document.Update()
+    except pywintypes.com_error:
+        pass
+    try:
+        status = feature.HealthStatus
+    except (pywintypes.com_error, AttributeError):
+        return True
+    return status in {getattr(constants, n) for n in _OK_HEALTH if hasattr(constants, n)}
+
+
+def delete_feature_keep_sketches(feature) -> None:
+    """Feature'i siler; tukettigi sketch'leri ve bagli is elemanlarini korur."""
+    try:
+        feature.Delete(True, True, True)
+    except (pywintypes.com_error, AttributeError, TypeError):
+        try:
+            feature.Delete()
+        except (pywintypes.com_error, AttributeError):
+            pass
+
+
+def ensure_healthy(document, feature, what: str = "feature"):
+    """Inventor bazen bir feature'i olusturur ama HATALI (in_error vb.) isaretler ve
+    hicbir geometri degismez; API cagrisi yine de basarili doner. Bu fonksiyon boyle
+    bir feature'i geri alir (sketch'leri korur) ve acik bir hata firlatir, boylece
+    tool sessizce 'basarili' donmez. Saglikliysa feature'i aynen dondurur."""
+    if feature_is_healthy(document, feature):
+        return feature
+    name = getattr(feature, "Name", "?")
+    label = health_label(feature.HealthStatus)
+    delete_feature_keep_sketches(feature)
+    raise RuntimeError(
+        f"Inventor {what} '{name}' olusturdu ama hatali isaretledi ({label}); feature geri alindi "
+        "(sketch'ler korundu). Geometriyi, yonu ve secilen referanslari kontrol edin."
+    )
+
+
+def count_closed_regions(sk) -> int:
+    """Sketch'teki kapali bolge (profil yolu) sayisini dondurur.
+
+    Profiles.Count sadece daha once olusturulmus Profile nesnelerini sayar
+    (yeni sketch'te hep 0). Bu yuzden gecici bir solid profili olusturup yol
+    sayisina bakiyor, sonra o gecici profili siliyoruz ki her cagri sketch'te
+    artik bir Profile nesnesi birakmasin.
+    """
+    try:
+        probe = sk.Profiles.AddForSolid()
+    except pywintypes.com_error:
+        return 0
+    try:
+        return probe.Count
+    finally:
+        try:
+            probe.Delete()
+        except (pywintypes.com_error, AttributeError):
+            pass
+
+
+def get_sketch3d(doc, name: str):
+    """Part dokumanindaki bir Sketch3D'yi adina gore bulur."""
+    comp_def = get_part_component_def(doc)
+    for sk in comp_def.Sketches3D:
+        if sk.Name == name:
+            return sk
+    raise LookupError(f"'{name}' adli 3D sketch bulunamadi.")
 
 
 def get_feature(doc, name: str):

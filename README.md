@@ -8,6 +8,11 @@ An [MCP](https://modelcontextprotocol.io) server that bridges Claude (or any MCP
 
 - **Sketching** — lines, rectangles, circles, arcs, polygons, polylines, slots, ellipses, splines, fillets, construction geometry, mirroring, constraints, and dimensions.
 - **3D part features** — extrude, revolve, sweep, loft, coil (helical threads/springs), hole, fillet, chamfer, shell, rectangular/circular pattern, mirror, combine (boolean union/subtract/intersect).
+- **3D sketches** — free-orientation 3D lines and splines (usable as sweep paths), plus work planes through three points or normal to a curve.
+- **Sheet metal** — convert a part to sheet metal, face, flange, and flat pattern with unfolded size.
+- **Threads** — standard (cosmetic) ISO metric threads on cylindrical faces.
+- **Model checks** — `inventor_check_model` health report (bodies, volume, size, failed features, open sketches); `inventor_finish_sketch` reports closed-region count.
+- **Scripting** — `inventor_run_script` runs a Python snippet against the Inventor COM API in a single call (see the security note below).
 - **Work geometry** — work planes, axes, and points.
 - **Parameters** — list, read, set, and create model parameters.
 - **Properties** — iProperties and mass properties (volume, mass, center of gravity, etc.).
@@ -19,7 +24,7 @@ An [MCP](https://modelcontextprotocol.io) server that bridges Claude (or any MCP
 - **Document & app control** — new/open/save/close documents, active document switching, status checks.
 - **Visualization** — zoom-to-fit and screenshot capture for visual verification.
 
-Tool implementations live under `inventor/tools/`, organized by domain (`sketch_tools.py`, `feature_tools.py`, `assembly_tools.py`, `joint_tools.py`, `drawing_tools.py`, `geometry_tools.py`, `parameter_tools.py`, `property_tools.py`, `appearance_tools.py`, `export_tools.py`, `view_tools.py`, `app_tools.py`).
+Tool implementations live under `inventor/tools/`, organized by domain (`sketch_tools.py`, `feature_tools.py`, `assembly_tools.py`, `joint_tools.py`, `drawing_tools.py`, `geometry_tools.py`, `parameter_tools.py`, `property_tools.py`, `appearance_tools.py`, `export_tools.py`, `view_tools.py`, `app_tools.py`, `sketch3d_tools.py`, `extra_tools.py`, `script_tools.py`).
 
 ## Requirements
 
@@ -56,7 +61,18 @@ To have the server launch Inventor when it isn't running (the old behaviour), se
   "args": ["C:\\path\\to\\repo\\inventor_mcp.py"],
   "env": { "INVENTOR_MCP_AUTOLAUNCH": "1" }
 }
-```
+``` With autolaunch on, a machine-wide lock ensures that several server processes or threads never open duplicate copies.
+
+### Environment variables
+
+| Variable | Effect |
+|---|---|
+| `INVENTOR_MCP_AUTOLAUNCH=1` | Launch Inventor on the first tool call if none is running (default: return an error). |
+| `INVENTOR_MCP_DISABLE_SCRIPT=1` | Do not register `inventor_run_script`. |
+| `INVENTOR_MCP_TRACE=<path.jsonl>` | Append every tool call (arguments, result, duration) to a JSONL file. Long string arguments and results are truncated. |
+| `INVENTOR_MCP_SESSION=<tag>` | Optional session label written into each trace record. |
+
+> **Security note:** `inventor_run_script` executes arbitrary Python with the server's permissions, i.e. full access to your machine, not just Inventor. Only connect this server to clients you trust, or set `INVENTOR_MCP_DISABLE_SCRIPT=1`.
 
 ### Using with Claude Desktop / Cowork
 
@@ -105,13 +121,32 @@ inventor_assembly_auto_joint_fasteners(skip=["pin:3"], dry_run=False)
 
 Occurrences whose names match `name_filter` (regex, default `screw|pin|washer`) are matched to a coaxial, coplanar circular edge on another occurrence. A head-underside-on-seat contact is preferred. Fasteners that already have joints or constraints are skipped, and duplicates (same file, identical position) are reported.
 
+## Testing
+
+Run both tests against a real Inventor before every push (or before opening a pull request):
+
+```powershell
+.venv\Scripts\python.exe tests\functional_test.py        # end-to-end tool test, prints PASS/FAIL per check
+.venv\Scripts\python.exe tests\check_single_instance.py  # 2 processes x 2 threads must share ONE Inventor
+```
+
+`functional_test.py` calls **every one of the server's tools** (it fails if any tool is never called) in a temporary folder (`%TEMP%\inv_mcp_test`): all sketch tools (each closed shape must be exactly one closed region), every feature (with volumes checked against the expected values), work geometry, parameters and units, iProperties, appearances, all export formats, assemblies (constraints, joints, patterns, BOM) and drawings (views, dimensions, parts lists, sheets, PDF/DWG). It closes its documents without saving, quits Inventor if it started it, and exits with code 0 only if every check passes. A full run takes about 3 minutes; pass section names to run only some, e.g. `functional_test.py build_parts drawing_test`.
+
 ## Architecture notes
 
-- `inventor/connection.py` manages the connection to `Inventor.Application`, re-initializing COM per call to stay safe across the multi-threaded calls an MCP server can receive. At import it only loads Inventor's type library (`gencache.EnsureModule`, which does not start Inventor) so that enum constants are available. The application itself is attached with `GetActiveObject` inside tool calls.
+- `inventor/connection.py` manages the connection to `Inventor.Application`, re-initializing COM per call to stay safe across the multi-threaded calls an MCP server can receive. Inventor's COM server is *single-use*: every `CreateObject`/`Dispatch("Inventor.Application")` starts a **new** Inventor process. The connection layer therefore always attaches through the Running Object Table first (`GetActiveObject`) and creates an instance only when none exists and `INVENTOR_MCP_AUTOLAUNCH=1` is set, under a named mutex. At import time it only loads the type library so `win32com.client.constants` is populated, without starting Inventor.
 - `inventor/registry.py` tracks sketch entities and other COM object references by an opaque `entity_id` string, so tool calls can refer back to objects created in earlier calls without re-querying geometry.
 - `inventor/helpers.py` and `inventor/units.py` provide shared geometry helpers and millimeter/centimeter unit conversions (Inventor's API is internally in centimeters).
 - Several feature/sketch collections in Inventor's COM type library are wrapped with `win32com.client.dynamic.Dispatch` rather than the early-bound gencache proxy, working around a `gen_py` cache staleness issue observed with certain collections (e.g. `CoilFeatures`, `SweepFeatures`, `LoftFeatures`, `CombineFeatures`).
 - Closed sketch profiles are built by chaining each new line from the previous line's own endpoint object, rather than via `AddCoincident` on independent points — this avoids a COM error Inventor raises when merging two line-endpoint `SketchPoint`s directly.
+
+## Credits
+
+- **[Andrzej Kalinowski](https://github.com/AndrzejKalinowski)** — assembly joint tools (`joint_tools.py`) with position-preserving joints and fastener auto-jointing, `inventor_assembly_get_occurrence`, robust face/edge listing for threaded and imported parts, re-resolving occurrence entity IDs after a server restart, and registry-based type library lookup ([PR #2](https://github.com/hsavas/inventor-mcp/pull/2)).
+
+- **[Sam-H101](https://github.com/Sam-H101)** — Inventor 2020 compatibility and correctness fixes: parameters in the document's own units, `affected_bodies` for extrude/revolve in multi-body parts, metric document templates, and `list_bodies` without `SurfaceBody.MassProperties` ([PR #1](https://github.com/hsavas/inventor-mcp/pull/1)).
+
+See [CHANGELOG.md](CHANGELOG.md) for the history of changes.
 
 ## License
 

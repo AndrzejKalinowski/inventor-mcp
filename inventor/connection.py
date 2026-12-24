@@ -1,112 +1,188 @@
 """Autodesk Inventor.Application baglanti yonetimi.
 
-Sunucunun baslamasi Inventor'u BASLATMAZ:
-- Import sirasinda sadece Inventor tip kutuphanesi (gencache.EnsureModule) yuklenir.
-  Bu, win32com.client.constants modulunu Inventor enum sabitleriyle
-  (kPartDocumentObject, kJoinOperation, vb.) doldurur; uygulamaya baglanmaz.
-- Uygulamaya ilk tool cagrisinda baglanilir ve varsayilan olarak sadece zaten
-  calisan bir Inventor'a (GetActiveObject) baglanilir. Calismiyorsa acik bir hata
-  dondurulur. INVENTOR_MCP_AUTOLAUNCH=1 ile eski davranis (gerekirse baslat) secilebilir.
+NEDEN IKI INVENTOR ACILIYORDU
+-----------------------------
+* Inventor COM sunucusu "single-use"dir: ProgID uzerinden yapilan HER
+  CoCreateInstance (Dispatch / EnsureDispatch / CreateObject) calisan bir
+  Inventor olsa bile YENI bir Inventor.exe (/Automation -Embedding) baslatir.
+* Otomasyonla baslatilan Inventor kendini Running Object Table'a (ROT)
+  kaydetmez, yani GetActiveObject onu bulamaz.
+* Eski kod modul import edilirken get_app() -> EnsureDispatch yapiyordu.
+  Claude Desktop MCP sunucusunu iki surec olarak baslattiginda her biri
+  acilista kendi Inventor'unu aciyordu.
+
+YENI DAVRANIS
+-------------
+1. Import sirasinda Inventor BASLATILMAZ; sadece tip kutuphanesi (gen_py)
+   yuklenir ki win32com.client.constants dolsun.
+2. Ilk tool cagrisinda once ROT'taki calisan Inventor'a baglanilir
+   (kullanicinin kendi actigi Inventor dahil).
+3. Hic yoksa varsayilan olarak acik bir hata dondurulur. INVENTOR_MCP_AUTOLAUNCH=1
+   ise makine genelinde bir mutex altinda TEK bir Inventor baslatilir ve ROT'a
+   biz kaydederiz. Boylece ayni surecin diger thread'leri ve diger MCP surecleri
+   ayni Inventor'a baglanir.
 """
 
 import os
+import threading
 import winreg
 
 import pythoncom
 import pywintypes
+import win32api
 import win32com.client
 import win32com.client.gencache
+import win32event
 
 PROG_ID = "Inventor.Application"
-
-# "Autodesk Inventor Object Library" tip kutuphanesi. GUID'in coclass'i (_Application),
-# Inventor.Application ProgID'sinin CLSID'i ile ayni (Inventor 2026 kayit defterinde dogrulandi).
+# Inventor Object Library tip kutuphanesi (gen_py: D98A091D-...x0x1x0)
 TYPELIB_GUID = "{D98A091D-3A0F-4C3E-B36E-61F62068D488}"
+TYPELIB_LCID, TYPELIB_MAJOR, TYPELIB_MINOR = 0, 1, 0
 
 AUTOLAUNCH_ENV = "INVENTOR_MCP_AUTOLAUNCH"
 
 # GetActiveObject: nesne Running Object Table'da yok (Inventor calismiyor).
 _MK_E_UNAVAILABLE = -2147221021  # 0x800401E3
+# ROT'ta kalmis olu (kapatilmis) Inventor kaydi: RPC sunucusu yok / baglanti koptu.
+_DEAD_SERVER = (-2147023174, -2147417848)  # 0x800706BA, 0x80010108
 
-_app = None
+MUTEX_NAME = "Local\\inventor_mcp_launch"
+MUTEX_TIMEOUT_MS = 180_000  # baska surec Inventor'u acarken en fazla bu kadar bekle
+
+_thread_lock = threading.Lock()
+_rot_cookie = None  # biz kaydettiysek ROT kaydinin cookie'si
+_launched_app = None  # baslattigimiz instance (ROT kaydini canli tutmak icin)
 
 
 def _autolaunch_enabled() -> bool:
     return os.environ.get(AUTOLAUNCH_ENV, "").strip().lower() in ("1", "true", "yes")
 
 
-def _load_type_library():
-    """Inventor tip kutuphanesini uygulamayi baslatmadan yukler (enum sabitleri icin).
+def _co_init() -> None:
+    try:
+        pythoncom.CoInitialize()
+    except pythoncom.com_error:
+        pass  # zaten bu thread'de initialize edilmis (S_FALSE)
 
-    Surum, kayit defterindeki HKCR\\TypeLib\\{GUID} altindaki en yuksek surumden alinir.
+
+def _typelib_version() -> tuple[int, int]:
+    """Kayitli en yuksek tip kutuphanesi surumunu HKCR\\TypeLib\\{GUID} altindan okur.
+
+    (Andrzej Kalinowski'nin PR #2'deki yaklasimi.) Okunamazsa varsayilan 1.0 kullanilir.
     """
     try:
         with winreg.OpenKey(winreg.HKEY_CLASSES_ROOT, "TypeLib\\" + TYPELIB_GUID) as key:
             versions = [winreg.EnumKey(key, i) for i in range(winreg.QueryInfoKey(key)[0])]
-    except OSError:
-        raise RuntimeError(
-            f"Inventor tip kutuphanesi {TYPELIB_GUID} kayit defterinde bulunamadi - Inventor kurulu mu?"
+        return max(tuple(int(p, 16) for p in v.split(".")) for v in versions)
+    except (OSError, ValueError):
+        return TYPELIB_MAJOR, TYPELIB_MINOR
+
+
+def _ensure_typelib() -> None:
+    """Inventor'u BASLATMADAN gen_py modulunu yukler -> constants dolar."""
+    major, minor = _typelib_version()
+    try:
+        win32com.client.gencache.EnsureModule(TYPELIB_GUID, TYPELIB_LCID, major, minor)
+    except Exception:
+        # Tip kutuphanesi bulunamazsa constants ilk baglantida (EnsureDispatch) dolar.
+        pass
+
+
+def _get_running():
+    """ROT'taki calisan Inventor'a bu thread icin early-bound proxy; yoksa None.
+
+    Sadece "calismiyor" durumunda None doner. Diger COM hatalari (orn. Inventor
+    mesgul) yukari tasinir ki mesgul bir Inventor varken ikincisi baslatilmasin.
+    """
+    try:
+        # win32com.client.GetActiveObject KULLANILMIYOR: sonucu coclass CLSID'i ile
+        # sarar ve gen_py'nin urettigi '_Application' coclass sinifinda
+        # default_interface olmadigi icin KeyError: '_dispobj_' verir.
+        disp = pythoncom.GetActiveObject(pywintypes.IID(PROG_ID)).QueryInterface(pythoncom.IID_IDispatch)
+        app = win32com.client.gencache.EnsureDispatch(disp)
+        _ = app.SoftwareVersion  # olu (kapatilmis) kayitlari ele
+        return app
+    except pywintypes.com_error as e:
+        if e.hresult == _MK_E_UNAVAILABLE or e.hresult in _DEAD_SERVER:
+            return None
+        raise
+    except (AttributeError, KeyError) as e:
+        raise LookupError(
+            f"Inventor is running but its COM proxy could not be created ({type(e).__name__}: {e}). "
+            "The win32com gen_py cache may be stale - delete it and try again."
         ) from None
-    major, minor = max(tuple(int(p, 16) for p in v.split(".")) for v in versions)
-    return win32com.client.gencache.EnsureModule(TYPELIB_GUID, 0, major, minor)
+
+
+def _launch_and_register():
+    """Yeni bir Inventor baslatir, gorunur yapar ve ROT'a kaydeder."""
+    global _rot_cookie, _launched_app
+
+    # DispatchEx her zaman yeni surec acar - burada istenen tam olarak bu.
+    raw = win32com.client.DispatchEx(PROG_ID)
+    app = win32com.client.gencache.EnsureDispatch(raw._oleobj_)
+    app.Visible = True
+
+    _launched_app = app
+
+    # Inventor genelde acilisi bitince kendini ROT'a kaydeder. Kaydetmediyse
+    # (otomasyon modu) biz kaydederiz; basarisiz olursa da baglanti calisir,
+    # sadece diger sureclerin ayni instance'i bulmasi o kayda baglidir.
+    if _get_running() is None:
+        if _rot_cookie is not None:
+            try:
+                pythoncom.RevokeActiveObject(_rot_cookie)
+            except pywintypes.com_error:
+                pass
+            _rot_cookie = None
+        try:
+            unk = app._oleobj_.QueryInterface(pythoncom.IID_IUnknown)
+            _rot_cookie = pythoncom.RegisterActiveObject(
+                unk, pywintypes.IID(PROG_ID), pythoncom.ACTIVEOBJECT_WEAK
+            )
+        except pywintypes.com_error:
+            pass
+    return app
 
 
 def get_app():
     """Calisan Inventor.Application nesnesini dondurur.
 
     Inventor calismiyorsa LookupError firlatir (inventor_tool bunu okunabilir hataya
-    cevirir); INVENTOR_MCP_AUTOLAUNCH=1 ise yeni bir instance baslatir.
+    cevirir); INVENTOR_MCP_AUTOLAUNCH=1 ise BIR KEZ baslatir.
 
     FastMCP her tool cagrisini farkli bir thread'de calistirabilir. COM
-    nesneleri apartment-threaded oldugu icin, bir thread'de olusturulan
-    dispatch pointer'ini baska bir thread'den dogrudan kullanmak
-    "No running instance" / com_error gibi rastgele hatalara yol acar.
-    Bu yuzden her cagrida CALISTIRAN THREAD icin once CoInitialize
-    yapiyoruz, sonra o thread'e ozel taze bir proxy aliyoruz - global
-    pointer'i thread'ler arasi paylasmiyoruz.
+    pointer'larini thread'ler arasi paylasmiyoruz: her cagrida bu thread icin
+    CoInitialize yapip ROT'tan taze bir proxy aliyoruz.
     """
-    global _app
+    _co_init()
 
-    try:
-        pythoncom.CoInitialize()
-    except pythoncom.com_error:
-        pass  # zaten bu thread'de initialize edilmis (S_FALSE)
+    app = _get_running()
+    if app is not None:
+        return app
 
-    try:
-        # win32com.client.GetActiveObject KULLANILMIYOR: sonucu coclass CLSID'i ile
-        # sarar ve gen_py'nin talebe gore urettigi '_Application' coclass sinifinda
-        # default_interface olmadigi icin KeyError: '_dispobj_' verir. Ham IDispatch'i
-        # alip EnsureDispatch'e veriyoruz; o, sinifi calisma zamani tip bilgisinden
-        # ('Application' arayuzu) cozer.
-        running = pythoncom.GetActiveObject(pywintypes.IID(PROG_ID)).QueryInterface(pythoncom.IID_IDispatch)
-    except pywintypes.com_error as e:
-        if e.hresult != _MK_E_UNAVAILABLE:
-            raise
-        running = None
-
-    if running is not None:
-        # Early-bound proxy (CastTo ve constants icin).
-        try:
-            app = win32com.client.gencache.EnsureDispatch(running)
-        except (AttributeError, KeyError) as e:
-            raise LookupError(
-                f"Inventor is running but its COM proxy could not be created ({type(e).__name__}: {e}). "
-                "The win32com gen_py cache may be stale - delete it and try again."
-            ) from None
-    elif _autolaunch_enabled():
-        # Inventor.Application COM sunucusu single-use'tir: ProgID uzerinden
-        # istek yapildiginda calisan instance yoksa yenisini baslatir.
-        app = win32com.client.gencache.EnsureDispatch(PROG_ID)
-        app.Visible = True
-    else:
+    if not _autolaunch_enabled():
         raise LookupError(
             "Inventor is not running — start Inventor and try again "
             f"(or set {AUTOLAUNCH_ENV}=1 to let the server launch it)."
         )
-    _app = app
-    return app
+
+    with _thread_lock:
+        mutex = win32event.CreateMutex(None, False, MUTEX_NAME)
+        try:
+            win32event.WaitForSingleObject(mutex, MUTEX_TIMEOUT_MS)
+            try:
+                # Beklerken baska thread/surec baslatip kaydetmis olabilir.
+                app = _get_running()
+                if app is None:
+                    app = _launch_and_register()
+                return app
+            finally:
+                win32event.ReleaseMutex(mutex)
+        finally:
+            win32api.CloseHandle(mutex)
 
 
-# Diger modullerdeki ust-seviye 'from win32com.client import constants' kullanimlari
-# (enum sozlukleri) bu modul import edildikten sonra calismalidir. Uygulamaya baglanmaz.
-_load_type_library()
+# Import'ta Inventor BASLATILMAZ. Sadece tip kutuphanesi yuklenir ki diger
+# modullerdeki ust-seviye 'from win32com.client import constants' kullanimlari
+# (OPERATION_MAP vb.) calissin.
+_ensure_typelib()

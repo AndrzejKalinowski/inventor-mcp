@@ -7,7 +7,19 @@ from win32com.client import constants
 
 from inventor import registry
 from inventor.connection import get_app
-from inventor.helpers import get_document, get_feature, get_part_component_def, get_sketch, inventor_tool
+from inventor.helpers import (
+    has_member,
+    delete_feature_keep_sketches,
+    ensure_healthy,
+    feature_is_healthy,
+    get_document,
+    get_feature,
+    get_part_component_def,
+    get_sketch,
+    get_sketch3d,
+    inventor_tool,
+    point3d,
+)
 from inventor.units import deg_to_rad, mm_to_cm
 
 OPERATION_MAP = {
@@ -91,8 +103,63 @@ def _resolve_edges(app, comp_def, edge_refs: list[str] | None):
     return _edge_collection(app, [registry.resolve(ref) for ref in edge_refs])
 
 
+def _apply_affected_bodies(app, comp_def, definition, affected_bodies: list[int] | None):
+    """join/cut/intersect islemlerinin hangi govdeleri etkileyecegini belirler.
+
+    Inventor'un varsayilani SADECE ILK govdedir. Cok govdeli bir partta bu sessizce
+    yanlis sonuc verir: yeni malzeme, gercekte kestigi/dokundugu govdelerle
+    birlesmek yerine 1. govdeye eklenir ve geri kalanlarla ic ice gecmis
+    (interference) ayri govdeler olusur. Bu yuzden hedef govdeler acikca verilebilir.
+    """
+    if not affected_bodies:
+        return
+    bodies = [comp_def.SurfaceBodies.Item(i) for i in affected_bodies]
+    definition.AffectedBodies = _object_collection(app, bodies)
+
+
+def _combine_into(app, comp_def, targets, tool_body, op):
+    """tool_body'yi hedef govdelere Combine ile uygular.
+
+    join: tum hedefler + tool tek govdede birlesir.
+    cut/intersect: her hedefe ayri ayri uygulanir (tool son adima kadar korunur).
+    """
+    combine_features = win32com.client.dynamic.Dispatch(comp_def.Features.CombineFeatures._oleobj_)
+    if op == constants.kJoinOperation:
+        tools = _object_collection(app, list(targets[1:]) + [tool_body])
+        combine_features.Add(targets[0], tools, op, False)
+        return
+    for idx, target in enumerate(targets):
+        keep = idx < len(targets) - 1
+        combine_features.Add(target, _object_collection(app, [tool_body]), op, keep)
+
+
+def _new_body_then_combine(app, comp_def, affected_bodies, op, make_feature):
+    """Definition nesnesi olmayan feature'lar icin AffectedBodies esdegeri.
+
+    Inventor 2020'de RevolveFeatures'in CreateRevolveDefinition'i (ve dolayisiyla
+    AffectedBodies'i) yoktur; AddFull/AddByAngle sadece bir operation alir ve
+    join/cut yine SADECE ilk govdeyi etkiler. Bu yuzden feature once AYRI bir
+    govde olarak olusturulur, sonra Combine ile istenen govdelere uygulanir.
+    """
+    targets = [comp_def.SurfaceBodies.Item(i) for i in affected_bodies]
+    names_before = {b.Name for b in comp_def.SurfaceBodies}
+
+    feature = make_feature(constants.kNewBodyOperation)
+
+    tool_body = None
+    for b in comp_def.SurfaceBodies:
+        if b.Name not in names_before:
+            tool_body = b
+            break
+    if tool_body is None:
+        tool_body = comp_def.SurfaceBodies.Item(comp_def.SurfaceBodies.Count)
+
+    _combine_into(app, comp_def, targets, tool_body, op)
+    return feature
+
+
 def _feature_summary(feature) -> dict:
-    return {"name": feature.Name, "type": feature.Type if hasattr(feature, "Type") else feature.__class__.__name__}
+    return {"name": feature.Name, "type": feature.Type if has_member(feature, "Type") else feature.__class__.__name__}
 
 
 def register(mcp):
@@ -104,6 +171,7 @@ def register(mcp):
         operation: str = "join",
         direction: str = "positive",
         taper_deg: float = 0.0,
+        affected_bodies: list[int] | None = None,
         doc: str | None = None,
     ) -> dict:
         """Sketch profilini extrude ederek bir feature olusturur.
@@ -111,6 +179,10 @@ def register(mcp):
         operation: 'join', 'cut', 'intersect', 'new_body'.
         direction: 'positive', 'negative', 'symmetric'.
         taper_deg: opsiyonel taslama acisi (derece).
+        affected_bodies: join/cut/intersect'in etkileyecegi govdelerin 1 tabanli
+        indeksleri (inventor_list_bodies). Verilmezse Inventor SADECE ILK govdeyi
+        etkiler; cok govdeli partlarda bu neredeyse her zaman istenmeyen sonuc
+        verir, bu yuzden govde sayisi birden fazlaysa acikca belirtin.
         """
         app = get_app()
         document = get_document(app, doc)
@@ -126,7 +198,9 @@ def register(mcp):
         if taper_deg:
             ext_def.TaperAngle = deg_to_rad(taper_deg)
         ext_def.SetDistanceExtent(mm_to_cm(distance_mm), dir_enum)
+        _apply_affected_bodies(app, comp_def, ext_def, affected_bodies)
         feature = ext_features.Add(ext_def)
+        ensure_healthy(document, feature, "extrude")
         return {"name": feature.Name, "type": "extrude"}
 
     @mcp.tool()
@@ -136,12 +210,18 @@ def register(mcp):
         axis: str,
         angle_deg: float = 360.0,
         operation: str = "join",
+        affected_bodies: list[int] | None = None,
         doc: str | None = None,
     ) -> dict:
         """Sketch profilini bir eksen etrafinda dondurerek (revolve) feature olusturur.
 
         axis: bir entity_id (sketch cizgisi) veya work axis adi (orn. 'Y Axis').
         angle_deg: 360 ise tam tur, aksi halde belirtilen aci kadar.
+        affected_bodies: bkz. inventor_extrude - verilmezse Inventor sadece ilk
+        govdeyi etkiler. Revolve'da bu, feature'i once ayri bir govde olarak
+        olusturup Combine ile uygulayarak saglanir (Inventor 2020'de revolve'un
+        AffectedBodies destegi yoktur), yani feature agacinda ek bir Combine
+        gorunur.
         """
         app = get_app()
         document = get_document(app, doc)
@@ -153,10 +233,20 @@ def register(mcp):
 
         profile = sk.Profiles.AddForSolid()
         rev_features = comp_def.Features.RevolveFeatures
-        if angle_deg >= 360.0:
-            feature = rev_features.AddFull(profile, axis_entity, op)
+
+        def _make(operation_enum):
+            if angle_deg >= 360.0:
+                return rev_features.AddFull(profile, axis_entity, operation_enum)
+            return rev_features.AddByAngle(
+                profile, axis_entity, deg_to_rad(angle_deg),
+                constants.kPositiveExtentDirection, operation_enum,
+            )
+
+        if affected_bodies and op != constants.kNewBodyOperation:
+            feature = _new_body_then_combine(app, comp_def, affected_bodies, op, _make)
         else:
-            feature = rev_features.AddByAngle(profile, axis_entity, deg_to_rad(angle_deg), constants.kPositiveExtentDirection, op)
+            feature = _make(op)
+        ensure_healthy(document, feature, "revolve")
         return {"name": feature.Name, "type": "revolve"}
 
     @mcp.tool()
@@ -257,21 +347,39 @@ def register(mcp):
         except pywintypes.com_error as exc:
             raise RuntimeError(f"Coil feature olusturulamadi: {exc}")
 
+        ensure_healthy(document, feature, "coil")
         return {"name": feature.Name, "type": "coil"}
 
     def _resolve_path_curve(document, comp_def, path_ref: str):
         """path_ref bir entity_id (kayitli cizgi/yay/spline) ise onu, degilse bir
-        sketch adi olarak yorumlayip o sketch'teki ilk egriyi dondurur."""
+        (2D veya 3D) sketch adi olarak yorumlayip o sketch'teki ilk egriyi dondurur.
+
+        Once 2D PlanarSketch olarak dener (SketchLines/SketchArcs/SketchSplines),
+        bulunamazsa Sketch3D olarak dener (SketchLines3D/SketchSplines3D) - bu
+        sonuncusu, eksen-hizali olmayan keyfi yonelimli 3B yollar (orn. bir
+        kurenin yuzeyini takip eden geodezik/buyuk-cember yaylar) icin kullanilir.
+        """
         try:
             return registry.resolve(path_ref)
         except LookupError:
             pass
-        sk = get_sketch(document, path_ref)
-        for coll_name in ("SketchLines", "SketchArcs", "SketchSplines"):
-            coll = getattr(sk, coll_name)
-            if coll.Count > 0:
-                return coll.Item(1)
-        raise LookupError(f"'{path_ref}' bir entity_id veya icinde egrisi olan bir sketch adi olarak bulunamadi.")
+        try:
+            sk = get_sketch(document, path_ref)
+            for coll_name in ("SketchLines", "SketchArcs", "SketchSplines"):
+                coll = getattr(sk, coll_name)
+                if coll.Count > 0:
+                    return coll.Item(1)
+        except LookupError:
+            pass
+        try:
+            sk3d = get_sketch3d(document, path_ref)
+            for coll_name in ("SketchLines3D", "SketchSplines3D"):
+                coll = getattr(sk3d, coll_name)
+                if coll.Count > 0:
+                    return coll.Item(1)
+        except LookupError:
+            pass
+        raise LookupError(f"'{path_ref}' bir entity_id veya icinde egrisi olan bir 2D/3D sketch adi olarak bulunamadi.")
 
     @mcp.tool()
     @inventor_tool
@@ -311,6 +419,7 @@ def register(mcp):
                 feature = sweep_features.AddUsingPath(profile, path_obj, op)
         except pywintypes.com_error as exc:
             raise RuntimeError(f"Sweep feature olusturulamadi: {exc}")
+        ensure_healthy(document, feature, "sweep")
         return {"name": feature.Name, "type": "sweep"}
 
     @mcp.tool()
@@ -349,6 +458,7 @@ def register(mcp):
             feature = loft_features.Add(loft_def)
         except pywintypes.com_error as exc:
             raise RuntimeError(f"Loft feature olusturulamadi: {exc}")
+        ensure_healthy(document, feature, "loft")
         return {"name": feature.Name, "type": "loft", "sections": sections}
 
     @mcp.tool()
@@ -379,6 +489,7 @@ def register(mcp):
             feature = combine_features.Add(base_body, tool_bodies, op, keep_tool_bodies)
         except pywintypes.com_error as exc:
             raise RuntimeError(f"Combine feature olusturulamadi: {exc}")
+        ensure_healthy(document, feature, "combine")
         return {"name": feature.Name, "type": "combine", "operation": operation}
 
     @mcp.tool()
@@ -394,27 +505,66 @@ def register(mcp):
         counterbore_depth_mm: float | None = None,
         countersink_diameter_mm: float | None = None,
         countersink_angle_deg: float | None = None,
+        direction: str = "auto",
         doc: str | None = None,
     ) -> dict:
         """Sketch'teki nokta(lar)dan delik (hole) feature'i olusturur.
 
         hole_type: 'simple', 'counterbore', 'countersink'.
         depth_mm verilmezse ve through_all=False ise delik 1mm derinliginde acilir.
+        direction: 'auto' (varsayilan) malzemeye giren yonu kendisi bulur (sketch
+        parcanin altinda da ustunde de olabilir); 'negative' / 'positive' sketch
+        normaline gore yonu zorlar. Sonuctaki 'direction' kullanilan yonu gosterir.
         """
         app = get_app()
         document = get_document(app, doc)
         comp_def = get_part_component_def(document)
         sk = get_sketch(document, sketch)
 
-        points = _object_collection(app, [registry.resolve(eid) for eid in point_entity_ids])
-
+        point_objs = [registry.resolve(eid) for eid in point_entity_ids]
         hole_features = comp_def.Features.HoleFeatures
-        placement = hole_features.CreateSketchPlacementDefinition(points)
-
         diameter_cm = mm_to_cm(diameter_mm)
-        direction = constants.kNegativeExtentDirection
         kind = hole_type.lower()
+        if kind not in ("simple", "counterbore", "countersink"):
+            raise LookupError(f"Gecersiz hole_type: '{hole_type}'. Gecerli degerler: simple, counterbore, countersink.")
+        dir_key = direction.lower()
+        if dir_key not in ("auto", "negative", "positive"):
+            raise LookupError(f"Gecersiz direction: '{direction}'. Gecerli degerler: auto, negative, positive.")
 
+        # Delik yonu sketch normaline gore tanimlanir ve hangi yonun malzemeye girdigi
+        # sketch'in parcanin hangi tarafinda oldugune baglidir (orn. XY'de z=0 tabanda
+        # 'negative', z=ust yuzdeki bir duzlemde 'positive' calisir). 'auto' once
+        # negative'i dener; Inventor delik feature'ini hatali isaretlerse geri alip
+        # positive ile tekrar dener.
+        if dir_key == "auto":
+            candidates = [constants.kNegativeExtentDirection, constants.kPositiveExtentDirection]
+        elif dir_key == "negative":
+            candidates = [constants.kNegativeExtentDirection]
+        else:
+            candidates = [constants.kPositiveExtentDirection]
+
+        feature = None
+        for i, hole_dir in enumerate(candidates):
+            last = i == len(candidates) - 1
+            placement = hole_features.CreateSketchPlacementDefinition(_object_collection(app, point_objs))
+            try:
+                feature = _add_hole(hole_features, placement, kind, diameter_cm, hole_dir, depth_mm, through_all,
+                                    counterbore_diameter_mm, counterbore_depth_mm,
+                                    countersink_diameter_mm, countersink_angle_deg)
+            except pywintypes.com_error:
+                if last:
+                    raise
+                continue  # bu yonde Inventor delik olusturmayi reddetti; diger yonu dene
+            if last or feature_is_healthy(document, feature):
+                break
+            delete_feature_keep_sketches(feature)
+
+        ensure_healthy(document, feature, "hole")
+        return {"name": feature.Name, "type": "hole",
+                "direction": "negative" if hole_dir == constants.kNegativeExtentDirection else "positive"}
+
+    def _add_hole(hole_features, placement, kind, diameter_cm, direction, depth_mm, through_all,
+                  counterbore_diameter_mm, counterbore_depth_mm, countersink_diameter_mm, countersink_angle_deg):
         if kind == "simple":
             if through_all:
                 feature = hole_features.AddDrilledByThroughAllExtent(placement, diameter_cm, direction)
@@ -441,10 +591,7 @@ def register(mcp):
             else:
                 depth_cm = mm_to_cm(depth_mm if depth_mm is not None else 1.0)
                 feature = hole_features.AddCSinkByDistanceExtent(placement, diameter_cm, depth_cm, direction, csink_diameter_cm, csink_angle_rad)
-        else:
-            raise LookupError(f"Gecersiz hole_type: '{hole_type}'. Gecerli degerler: simple, counterbore, countersink.")
-
-        return {"name": feature.Name, "type": "hole"}
+        return feature
 
     @mcp.tool()
     @inventor_tool
@@ -473,6 +620,7 @@ def register(mcp):
         else:
             edges = _resolve_edges(app, comp_def, edge_refs)
         feature = comp_def.Features.FilletFeatures.AddSimple(edges, mm_to_cm(radius_mm))
+        ensure_healthy(document, feature, "fillet")
         return {"name": feature.Name, "type": "fillet"}
 
     @mcp.tool()
@@ -487,6 +635,7 @@ def register(mcp):
         comp_def = get_part_component_def(document)
         edges = _resolve_edges(app, comp_def, edge_refs)
         feature = comp_def.Features.ChamferFeatures.AddUsingDistance(edges, mm_to_cm(distance_mm))
+        ensure_healthy(document, feature, "chamfer")
         return {"name": feature.Name, "type": "chamfer"}
 
     @mcp.tool()
@@ -499,6 +648,7 @@ def register(mcp):
         faces = _face_collection(app, [registry.resolve(ref) for ref in face_refs]) if face_refs else app.TransientObjects.CreateFaceCollection()
         shell_def = comp_def.Features.ShellFeatures.CreateShellDefinition(faces, mm_to_cm(thickness_mm), constants.kInsideShellDirection)
         feature = comp_def.Features.ShellFeatures.Add(shell_def)
+        ensure_healthy(document, feature, "shell")
         return {"name": feature.Name, "type": "shell"}
 
     @mcp.tool()
@@ -548,6 +698,7 @@ def register(mcp):
                 XSpacing=mm_to_cm(x_spacing_mm),
                 ComputeType=constants.kIdenticalCompute,
             )
+        ensure_healthy(document, rect_feature, "rectangular_pattern")
         return {"name": rect_feature.Name, "type": "rectangular_pattern"}
 
     @mcp.tool()
@@ -574,6 +725,7 @@ def register(mcp):
         circ_feature = comp_def.Features.CircularPatternFeatures.Add(
             parents, axis_entity, True, count, deg_to_rad(angle_deg), True, constants.kIdenticalCompute
         )
+        ensure_healthy(document, circ_feature, "circular_pattern")
         return {"name": circ_feature.Name, "type": "circular_pattern"}
 
     @mcp.tool()
@@ -595,6 +747,7 @@ def register(mcp):
         plane_obj = _resolve_plane(comp_def, plane_name)
 
         mirror_feature = comp_def.Features.MirrorFeatures.Add(parents, plane_obj)
+        ensure_healthy(document, mirror_feature, "mirror")
         return {"name": mirror_feature.Name, "type": "mirror"}
 
     @mcp.tool()
@@ -618,6 +771,72 @@ def register(mcp):
             new_plane.Name = name
         entity_id = registry.register(document.DisplayName, "_workfeatures", "plane", new_plane)
         return {"entity_id": entity_id, "name": new_plane.Name}
+
+    @mcp.tool()
+    @inventor_tool
+    async def inventor_create_work_plane_three_points(
+        x1: float, y1: float, z1: float,
+        x2: float, y2: float, z2: float,
+        x3: float, y3: float, z3: float,
+        name: str | None = None,
+        doc: str | None = None,
+    ) -> dict:
+        """Keyfi 3 nokta (mm, es-dogrusal olmamali) uzerinden gecen, HERHANGI BIR
+        yonelimde (eksene hizali olmak zorunda degil) yeni bir work plane olusturur.
+
+        inventor_create_work_plane sadece XY/XZ/YZ'ye PARALEL (ofsetli) duzlemler
+        olusturabilir; bu arac ise WorkPlanes.AddByThreePoints API'sini kullanarak
+        gercekten keyfi yonelimli bir duzlem kurar (orn. orijin + kure uzerindeki
+        iki nokta ile o iki noktanin buyuk-cember duzlemi). Her nokta icin arka
+        planda bir WorkPoint olusturulur (bu 3 WorkPoint dokumanin feature
+        agacinda gorunur kalir).
+        """
+        app = get_app()
+        document = get_document(app, doc)
+        comp_def = get_part_component_def(document)
+
+        wp1 = comp_def.WorkPoints.AddFixed(point3d(app, x1, y1, z1))
+        wp2 = comp_def.WorkPoints.AddFixed(point3d(app, x2, y2, z2))
+        wp3 = comp_def.WorkPoints.AddFixed(point3d(app, x3, y3, z3))
+        new_plane = comp_def.WorkPlanes.AddByThreePoints(wp1, wp2, wp3)
+        if name:
+            new_plane.Name = name
+        entity_id = registry.register(document.DisplayName, "_workfeatures", "plane", new_plane)
+        return {
+            "entity_id": entity_id,
+            "name": new_plane.Name,
+            "points_mm": [[x1, y1, z1], [x2, y2, z2], [x3, y3, z3]],
+        }
+
+    @mcp.tool()
+    @inventor_tool
+    async def inventor_create_work_plane_normal_to_curve(
+        curve_ref: str,
+        x_mm: float, y_mm: float, z_mm: float,
+        name: str | None = None,
+        doc: str | None = None,
+    ) -> dict:
+        """Bir egriye (curve_ref: entity_id - orn. bir Sketch3D cizgisi/spline'i
+        veya govde kenari), verilen nokta (mm) uzerinde DIK olan bir work plane
+        olusturur (WorkPlanes.AddByNormalToCurve).
+
+        Ozellikle Sweep feature'i icin, path'in baslangic noktasinda path'e tam
+        dik bir profil duzlemi kurmak icin kullanilir - boylece sweep profili
+        (orn. cubugun dairesel kesiti) yolun yonune tam dogru hizalanir.
+        curve_ref icin inventor_sketch3d_add_line/_add_spline'in dondurdugu
+        entity_id kullanilabilir.
+        """
+        app = get_app()
+        document = get_document(app, doc)
+        comp_def = get_part_component_def(document)
+
+        curve = registry.resolve(curve_ref)
+        point_on_curve = comp_def.WorkPoints.AddFixed(point3d(app, x_mm, y_mm, z_mm))
+        new_plane = comp_def.WorkPlanes.AddByNormalToCurve(curve, point_on_curve)
+        if name:
+            new_plane.Name = name
+        entity_id = registry.register(document.DisplayName, "_workfeatures", "plane", new_plane)
+        return {"entity_id": entity_id, "name": new_plane.Name, "point_mm": [x_mm, y_mm, z_mm]}
 
     @mcp.tool()
     @inventor_tool
