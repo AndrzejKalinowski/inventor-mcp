@@ -7,7 +7,7 @@ from win32com.client import CastTo, constants
 
 from inventor import registry
 from inventor.connection import get_app
-from inventor.helpers import get_assembly_component_def, get_document, inventor_tool
+from inventor.helpers import format_com_error, get_assembly_component_def, get_document, inventor_tool
 from inventor.tools.geometry_tools import edge_summary, face_summary
 from inventor.units import cm_to_mm, deg_to_rad, mm_to_cm, rad_to_deg
 
@@ -142,6 +142,32 @@ def _folder_contents(folder) -> list[str]:
         except (pywintypes.com_error, AttributeError):
             names.append(node.BrowserNodeDefinition.Label)
     return names
+
+
+def _folder_occurrences(folder) -> list:
+    """Klasordeki dugumlerden occurrence olanlar (COM nesneleri)."""
+    nodes = folder.BrowserNode.BrowserNodes
+    result = []
+    for i in range(1, nodes.Count + 1):
+        try:
+            native = nodes.Item(i).NativeObject
+            if native is not None and native.Type == constants.kComponentOccurrenceObject:
+                result.append(native)
+        except pywintypes.com_error:
+            continue
+    return result
+
+
+def _select_top_level(comp_def, occurrences, name_filter) -> list:
+    """Ad listesi veya regex (en ust seviye adlarla, buyuk/kucuk harf duyarsiz) ile occurrence secer."""
+    if name_filter is not None:
+        try:
+            pattern = re.compile(name_filter, re.IGNORECASE)
+        except re.error as e:
+            raise LookupError(f"Gecersiz name_filter: '{name_filter}' ({e}).")
+        all_occs = comp_def.Occurrences
+        return [all_occs.Item(i) for i in range(1, all_occs.Count + 1) if pattern.search(all_occs.Item(i).Name)]
+    return [_resolve_occurrence(comp_def, ref) for ref in occurrences]
 
 
 def _object_collection(app, items):
@@ -312,16 +338,7 @@ def register(mcp):
         app = get_app()
         document = get_document(app, doc)
         comp_def = get_assembly_component_def(document)
-
-        if name_filter is not None:
-            try:
-                pattern = re.compile(name_filter, re.IGNORECASE)
-            except re.error as e:
-                raise LookupError(f"Gecersiz name_filter: '{name_filter}' ({e}).")
-            all_occs = comp_def.Occurrences
-            targets = [all_occs.Item(i) for i in range(1, all_occs.Count + 1) if pattern.search(all_occs.Item(i).Name)]
-        else:
-            targets = [_resolve_occurrence(comp_def, ref) for ref in occurrences]
+        targets = _select_top_level(comp_def, occurrences, name_filter)
 
         pane = _model_browser_pane(document)
         top_path = pane.TopNode.FullPath
@@ -368,6 +385,69 @@ def register(mcp):
         get_assembly_component_def(document)  # sadece montaj dokumanlari
         pane = _model_browser_pane(document)
         return [{"name": f.Name, "occurrences": _folder_contents(f)} for f in _top_level_folders(pane)]
+
+    @mcp.tool()
+    @inventor_tool
+    async def inventor_assembly_set_suppressed(
+        suppressed: bool = True,
+        occurrences: list[str] | None = None,
+        name_filter: str | None = None,
+        folder: str | None = None,
+        dry_run: bool = False,
+        doc: str | None = None,
+    ) -> dict:
+        """En ust seviye occurrence'lari bastirir (suppress) veya geri acar (suppressed=False).
+
+        Secim icin tam olarak biri: occurrences (ad listesi), name_filter (en ust seviye
+        adlarla eslesen regex, buyuk/kucuk harf duyarsiz) veya folder (model tarayicisindaki
+        klasor adi; icindeki occurrence'lar).
+        Bastirma aktif model state'e kaydedilir (sonuctaki 'model_state'). Dokuman ASLA
+        kaydedilmez (Suppress SkipDocumentSave=True ile cagrilir). Zaten istenen durumda
+        olanlar 'unchanged' altinda raporlanir. dry_run=True: degistirilecekleri dondurur.
+        """
+        if sum(x is not None for x in (occurrences, name_filter, folder)) != 1:
+            raise LookupError("occurrences, name_filter veya folder'dan tam olarak biri verilmeli.")
+        app = get_app()
+        document = get_document(app, doc)
+        comp_def = get_assembly_component_def(document)
+
+        if folder is not None:
+            match = next((f for f in _top_level_folders(_model_browser_pane(document)) if f.Name == folder), None)
+            if match is None:
+                raise LookupError(f"'{folder}' adli tarayici klasoru bulunamadi.")
+            targets = _folder_occurrences(match)
+        else:
+            targets = _select_top_level(comp_def, occurrences, name_filter)
+
+        changed, unchanged, failed = [], [], []
+        for occ in targets:
+            if bool(occ.Suppressed) == suppressed:
+                unchanged.append(occ.Name)
+                continue
+            if dry_run:
+                changed.append(occ.Name)
+                continue
+            try:
+                if suppressed:
+                    occ.Suppress(True)  # SkipDocumentSave=True: dokumani kaydetme
+                else:
+                    occ.Unsuppress()
+                changed.append(occ.Name)
+            except pywintypes.com_error as e:
+                failed.append({"occurrence": occ.Name, "error": format_com_error(e)})
+
+        try:
+            model_state = comp_def.ModelStates.ActiveModelState.Name
+        except pywintypes.com_error:
+            model_state = None
+        return {
+            "suppressed": suppressed,
+            "dry_run": dry_run,
+            "model_state": model_state,
+            "changed": changed,
+            "unchanged": unchanged,
+            "failed": failed,
+        }
 
     @mcp.tool()
     @inventor_tool
