@@ -1,5 +1,25 @@
 # Changelog
 
+## 2026-12-24
+
+### Added
+- `inventor_list_materials`, `inventor_get_material`, `inventor_set_material` —
+  physical materials with densities. Assignment needs the exact name.
+- `inventor_set_mass_override` — override or clear mass/volume of a part or assembly.
+- `inventor_get_mass_properties` works on assemblies and, with `occurrence`, on one
+  component in assembly space; it reports whether mass/volume are overridden.
+- `inventor_list_parameters` works on assemblies.
+- `inventor_assembly_set_suppressed`, browser folder tools, nested occurrence paths.
+- `tests/functional_test.py --isolated` runs in a separate Inventor.
+
+### Fixed
+- `inventor_export` to STL wrote no file when Inventor's last-used STL settings had a
+  custom resolution unsuitable for the part; it now retries at High resolution.
+
+### Changed
+- Inventor is launched only when `INVENTOR_MCP_AUTOLAUNCH=1` is set.
+- A document name shared by several open files is rejected; pass the full path.
+
 ## 2026-10-20
 
 ### Added

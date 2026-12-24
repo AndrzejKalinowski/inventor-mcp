@@ -14,8 +14,9 @@ An [MCP](https://modelcontextprotocol.io) server that bridges Claude (or any MCP
 - **Model checks** — `inventor_check_model` health report (bodies, volume, size, failed features, open sketches); `inventor_finish_sketch` reports closed-region count.
 - **Scripting** — `inventor_run_script` runs a Python snippet against the Inventor COM API in a single call (see the security note below).
 - **Work geometry** — work planes, axes, and points.
-- **Parameters** — list, read, set, and create model parameters.
-- **Properties** — iProperties and mass properties (volume, mass, center of gravity, etc.).
+- **Parameters** — list and read part and assembly parameters; set and create part parameters.
+- **Properties** — iProperties and mass properties (volume, mass, center of gravity, inertia) of parts, assemblies and single components in assembly space; mass/volume override. Center of gravity and inertia are read-only in the Inventor API; inertia scales with an overridden mass.
+- **Materials** — search the material libraries with densities, read and assign a part's physical material.
 - **Geometry inspection** — list bodies, faces, edges, and bounding boxes.
 - **Assemblies** — place/ground/position components, inspect a single occurrence's position and rotation, add and inspect mate constraints, rectangular/circular component patterns, bill of materials.
 - **Joints** — rigid, rotational, slider, cylindrical, planar, and ball assembly joints with optional angular/linear limits; joints keep already-placed parts where they are by default; list, delete, and drive joints to test motion; automatically joint screws/pins/washers to the parts they sit on.
@@ -24,7 +25,7 @@ An [MCP](https://modelcontextprotocol.io) server that bridges Claude (or any MCP
 - **Document & app control** — new/open/save/close documents, active document switching, status checks.
 - **Visualization** — zoom-to-fit and screenshot capture for visual verification.
 
-Tool implementations live under `inventor/tools/`, organized by domain (`sketch_tools.py`, `feature_tools.py`, `assembly_tools.py`, `joint_tools.py`, `drawing_tools.py`, `geometry_tools.py`, `parameter_tools.py`, `property_tools.py`, `appearance_tools.py`, `export_tools.py`, `view_tools.py`, `app_tools.py`, `sketch3d_tools.py`, `extra_tools.py`, `script_tools.py`).
+Tool implementations live under `inventor/tools/`, organized by domain (`sketch_tools.py`, `feature_tools.py`, `assembly_tools.py`, `joint_tools.py`, `drawing_tools.py`, `geometry_tools.py`, `parameter_tools.py`, `property_tools.py`, `material_tools.py`, `appearance_tools.py`, `export_tools.py`, `view_tools.py`, `app_tools.py`, `sketch3d_tools.py`, `extra_tools.py`, `script_tools.py`).
 
 ## Requirements
 
@@ -127,8 +128,11 @@ Run both tests against a real Inventor before every push (or before opening a pu
 
 ```powershell
 .venv\Scripts\python.exe tests\functional_test.py        # end-to-end tool test, prints PASS/FAIL per check
+.venv\Scripts\python.exe tests\functional_test.py --isolated  # same, in a separate second Inventor
 .venv\Scripts\python.exe tests\check_single_instance.py  # 2 processes x 2 threads must share ONE Inventor
 ```
+
+The tests close every open document without saving, so `functional_test.py` refuses to run in an Inventor that has documents open. Use `--isolated` to leave your own session alone.
 
 `functional_test.py` calls **every one of the server's tools** (it fails if any tool is never called) in a temporary folder (`%TEMP%\inv_mcp_test`): all sketch tools (each closed shape must be exactly one closed region), every feature (with volumes checked against the expected values), work geometry, parameters and units, iProperties, appearances, all export formats, assemblies (constraints, joints, patterns, BOM) and drawings (views, dimensions, parts lists, sheets, PDF/DWG). It closes its documents without saving, quits Inventor if it started it, and exits with code 0 only if every check passes. A full run takes about 3 minutes; pass section names to run only some, e.g. `functional_test.py build_parts drawing_test`.
 

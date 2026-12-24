@@ -3,6 +3,10 @@
 Run BEFORE every push:   .venv\\Scripts\\python.exe tests\\functional_test.py
 Works in %TEMP%\\inv_mcp_test, closes its documents without saving and quits
 Inventor afterwards if this test started it. Exit code 0 = all passed.
+
+The tests close EVERY open document without saving, so they refuse to run in an
+Inventor that has documents open. Pass --isolated to test in a separate, second
+Inventor process and leave the running one alone.
 """
 
 import asyncio
@@ -722,6 +726,138 @@ async def drawing_test(mcp):
     await call(mcp, "inventor_close_all_documents", save=False)
 
 
+def start_isolated_inventor():
+    """Starts a second Inventor and makes the server use only that one."""
+    import win32com.client
+    import win32process
+    from inventor import connection
+
+    def pids():
+        out = subprocess.run(["tasklist", "/FI", "IMAGENAME eq Inventor.exe", "/FO", "CSV", "/NH"],
+                             capture_output=True, text=True).stdout
+        return {int(line.split('","')[1]) for line in out.splitlines() if line.startswith('"Inventor')}
+
+    before = pids()
+    app = win32com.client.gencache.EnsureDispatch(win32com.client.DispatchEx(connection.PROG_ID)._oleobj_)
+    pid = win32process.GetWindowThreadProcessId(app.MainFrameHWND)[1]
+    if pid in before or app.Documents.Count:
+        raise SystemExit("ABORT: could not get a separate, empty Inventor; nothing was touched.")
+    app.SilentOperation = True
+    connection._get_running = lambda: app
+    print(f"isolated Inventor pid {pid} (already running: {sorted(before)})", flush=True)
+    return app
+
+
+async def mass_material_tests(mcp):
+    """Box 100x50x20 mm (100 cm^3): mass, material, override; then the same in an assembly."""
+    box = os.path.join(WORK, "Box.ipt")
+    await call(mcp, "inventor_new_document", doc_type="part")
+    await call(mcp, "inventor_create_sketch", plane="XY", name="S")
+    await call(mcp, "inventor_sketch_add_rectangle", sketch="S", x1=0, y1=0, x2=100, y2=50)
+    await call(mcp, "inventor_finish_sketch", sketch="S")
+    await call(mcp, "inventor_extrude", sketch="S", distance_mm=20)
+
+    def close(a, b, rel=1e-4):
+        return abs(a - b) <= rel * max(abs(b), 1e-9)
+
+    mats = await call(mcp, "inventor_list_materials", query="alumin", limit=5)
+    mats = mats if isinstance(mats, list) else [mats]
+    check("list_materials returns densities", mats and all(m["density_kg_m3"] for m in mats), mats)
+    mat = mats[0]
+    r = await call(mcp, "inventor_set_material", material_name=mat["name"], library=mat["library"])
+    expected = mat["density_kg_m3"] * 1e-4  # 100 cm^3 = 1e-4 m^3
+    check("set_material gives density x volume", close(r["mass_after_kg"], expected), (r, expected))
+    got = await call(mcp, "inventor_get_material")
+    check("get_material reads it back", got["material"] == mat["name"], got)
+    try:
+        await call(mcp, "inventor_set_material", material_name="alumin")
+        check("set_material rejects a partial name", False)
+    except Exception as e:  # noqa: BLE001
+        check("set_material rejects a partial name", mat["name"] in str(e), str(e))
+
+    base = await call(mcp, "inventor_get_mass_properties")
+    check("part center of mass", same_pos(base["center_of_mass_mm"], [50, 25, 10]), base)
+    o = await call(mcp, "inventor_set_mass_override", mass_kg=2.5)
+    a = o["after"]
+    check("mass override applied", close(a["mass_kg"], 2.5) and a["mass_overridden"], o)
+    print("INFO inertia ratio / mass ratio after override:",
+          a["principal_moments_of_inertia_kg_mm2"][0] / base["principal_moments_of_inertia_kg_mm2"][0],
+          2.5 / base["mass_kg"])
+    o = await call(mcp, "inventor_set_mass_override", clear=True)
+    check("mass override cleared", close(o["after"]["mass_kg"], base["mass_kg"]) and not o["after"]["mass_overridden"], o)
+    o = await call(mcp, "inventor_set_mass_override", volume_mm3=50000)
+    check("volume override applied", close(o["after"]["volume_mm3"], 50000) and o["after"]["volume_overridden"], o["after"])
+    o = await call(mcp, "inventor_set_mass_override", clear=True)
+    check("volume override cleared", close(o["after"]["volume_mm3"], 100000), o["after"])
+    await call(mcp, "inventor_set_mass_override", mass_kg=2.0)
+    await call(mcp, "inventor_save_document", save_as_path=box)
+    await call(mcp, "inventor_close_document", save=False)
+
+    asm = os.path.join(WORK, "Boxes.iam")
+    await call(mcp, "inventor_new_document", doc_type="assembly")
+    await call(mcp, "inventor_assembly_place_component", file_path=box)
+    second = await call(mcp, "inventor_assembly_place_component", file_path=box, x_mm=200)
+    m = await call(mcp, "inventor_get_mass_properties")
+    check("assembly mass sums overridden parts", close(m["mass_kg"], 4.0), m)
+    check("assembly center of mass", same_pos(m["center_of_mass_mm"], [150, 25, 10]), m["center_of_mass_mm"])
+    one = await call(mcp, "inventor_get_mass_properties", occurrence=second["name"])
+    check("occurrence mass in assembly space",
+          close(one["mass_kg"], 2.0) and same_pos(one["center_of_mass_mm"], [250, 25, 10]), one)
+    f1 = await call(mcp, "inventor_assembly_list_occurrence_faces", occurrence="Box:1")
+    f2 = await call(mcp, "inventor_assembly_list_occurrence_faces", occurrence="Box:2")
+    await call(mcp, "inventor_assembly_add_constraint", constraint_type="mate", entity_one=f1[0]["entity_id"],
+               entity_two=f2[0]["entity_id"], offset_mm=7)
+    params = await call(mcp, "inventor_list_parameters")
+    params = params if isinstance(params, list) else [params]
+    check("assembly parameters include the 7 mm mate offset", any(close(p["value"], 7) for p in params), params)
+    o = await call(mcp, "inventor_set_mass_override", mass_kg=9)
+    check("assembly mass override", close(o["after"]["mass_kg"], 9) and o["after"]["mass_overridden"], o["after"])
+    await call(mcp, "inventor_set_mass_override", clear=True)
+    await call(mcp, "inventor_save_document", save_as_path=asm)
+    await call(mcp, "inventor_get_mass_properties")
+    await call(mcp, "inventor_get_mass_properties", occurrence="Box:1")
+    await call(mcp, "inventor_list_parameters")
+    docs = await call(mcp, "inventor_list_documents")
+    check("reading mass and parameters leaves documents clean", not any(d["dirty"] for d in docs), docs)
+
+    # Browser folder + suppress by folder; suppressed parts drop out of the assembly mass.
+    dry = await call(mcp, "inventor_assembly_create_browser_folder", folder_name="F", name_filter="Box:2", dry_run=True)
+    check("browser folder dry run changes nothing",
+          dry["added"] == ["Box:2"] and not await call(mcp, "inventor_assembly_list_browser_folders"), dry)
+    await call(mcp, "inventor_assembly_create_browser_folder", folder_name="F", name_filter="Box:2")
+    folders = await call(mcp, "inventor_assembly_list_browser_folders")
+    folders = folders if isinstance(folders, list) else [folders]
+    check("browser folder holds Box:2", folders == [{"name": "F", "occurrences": ["Box:2"]}], folders)
+    sup = await call(mcp, "inventor_assembly_set_suppressed", folder="F")
+    m = await call(mcp, "inventor_get_mass_properties")
+    check("suppressing the folder removes its mass", sup["changed"] == ["Box:2"] and close(m["mass_kg"], 2.0), (sup, m["mass_kg"]))
+    sup = await call(mcp, "inventor_assembly_set_suppressed", folder="F", suppressed=False)
+    m = await call(mcp, "inventor_get_mass_properties")
+    check("unsuppressing restores it", sup["changed"] == ["Box:2"] and close(m["mass_kg"], 4.0), (sup, m["mass_kg"]))
+    await call(mcp, "inventor_save_document")
+
+    await call(mcp, "inventor_new_document", doc_type="assembly")
+    await call(mcp, "inventor_assembly_place_component", file_path=asm, y_mm=1000)
+    n = await call(mcp, "inventor_get_mass_properties", occurrence="Boxes:1/Box:1")
+    whole = await call(mcp, "inventor_get_mass_properties")
+    check("nested occurrence mass in top assembly space",
+          close(n["mass_kg"], 2.0) and close(whole["mass_kg"], 4.0) and abs(n["center_of_mass_mm"][1] - 1025) < 60, n)
+
+    # Two open files with the same name: a write must not pick one silently.
+    os.makedirs(os.path.join(WORK, "other"), exist_ok=True)
+    twin = os.path.join(WORK, "other", "Box.ipt")
+    shutil.copy(box, twin)
+    await call(mcp, "inventor_open_document", path=twin)
+    try:
+        await call(mcp, "inventor_set_mass_override", mass_kg=1, doc="Box.ipt")
+        check("ambiguous document name is rejected", False)
+    except Exception as e:  # noqa: BLE001
+        check("ambiguous document name is rejected", "Box.ipt" in str(e), str(e))
+    o = await call(mcp, "inventor_set_mass_override", mass_kg=1, doc=twin)
+    check("full path selects the right twin", o["document"] == twin, o["document"])
+    await call(mcp, "inventor_close_all_documents", save=False)
+
+
 async def main() -> int:
     shutil.rmtree(WORK, ignore_errors=True)
     os.makedirs(WORK)
@@ -732,13 +868,22 @@ async def main() -> int:
     tools = [t.name for t in await mcp.list_tools()]
     check("tools registered", len(tools) >= 100, len(tools))
 
+    isolated = "--isolated" in sys.argv
+    if isolated:
+        iso_app = start_isolated_inventor()
+    elif before == 0:
+        os.environ["INVENTOR_MCP_AUTOLAUNCH"] = "1"
+
     status = await call(mcp, "inventor_get_status")
+    if not isolated and status.get("documents"):
+        raise SystemExit("ABORT: Inventor has documents open and these tests close everything without saving. "
+                         "Close them first or use --isolated.")
     check("connected to Inventor", status.get("running"), status.get("version"))
-    started_here = before == 0
+    started_here = before == 0 and not isolated
     try:
         sections = (build_parts, assembly_tests, part_feature_tests, units_and_bodies_tests,
                     sketch_tools_test, edge_feature_test, body_feature_test, part_utility_test,
-                    document_test, assembly_more_test, drawing_test)
+                    document_test, assembly_more_test, drawing_test, mass_material_tests)
         only = [a for a in sys.argv[1:] if not a.startswith("-")]
         if only:  # e.g. functional_test.py build_parts drawing_test
             sections = [s for s in sections if s.__name__ in only]
@@ -760,7 +905,10 @@ async def main() -> int:
             await call(mcp, "inventor_close_all_documents", save=False)
         except Exception:
             pass
-        check("still exactly one Inventor", inventor_count() == max(before, 1), inventor_count())
+        if isolated:
+            iso_app.Quit()
+        else:
+            check("still exactly one Inventor", inventor_count() == max(before, 1), inventor_count())
         if started_here:
             from inventor.connection import get_app
             get_app().Quit()

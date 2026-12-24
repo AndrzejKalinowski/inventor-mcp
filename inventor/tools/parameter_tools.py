@@ -4,7 +4,7 @@ import pywintypes
 from win32com.client import constants
 
 from inventor.connection import get_app
-from inventor.helpers import get_document, get_part_component_def, inventor_tool
+from inventor.helpers import get_document, get_model_component_def, get_part_component_def, inventor_tool
 
 PARAMETER_TYPE_NAMES = {
     constants.kModelParameter: "model",
@@ -73,10 +73,14 @@ def register(mcp):
     @mcp.tool()
     @inventor_tool
     async def inventor_list_parameters(doc: str | None = None) -> list[dict]:
-        """Part dokumanindaki tum parametreleri (model + kullanici + referans) listeler."""
+        """Part veya Assembly dokumanindaki tum parametreleri (model + kullanici + referans) listeler.
+
+        Assembly icin sadece montajin kendi parametreleri (kisitlama/joint degerleri,
+        kullanici parametreleri) doner; parcalarinkiler icin parcanin adini 'doc' olarak verin.
+        """
         app = get_app()
         document = get_document(app, doc)
-        comp_def = get_part_component_def(document)
+        comp_def = get_model_component_def(document)
         return [_parameter_summary(p, document) for p in comp_def.Parameters]
 
     @mcp.tool()

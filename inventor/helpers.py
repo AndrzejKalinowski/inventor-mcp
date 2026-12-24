@@ -117,9 +117,18 @@ def get_document(app, name: str | None = None):
             raise LookupError("Acik bir dokuman yok ve 'name' belirtilmedi.")
         return doc
 
+    matches = []
     for d in app.Documents:
-        if d.DisplayName == name or d.FullFileName == name:
+        if d.FullFileName == name:
             return d
+        if d.DisplayName == name:
+            matches.append(d)
+    if len(matches) > 1:
+        # Ayni adli dosyalar (farkli klasorlerde) acikken yanlis dokumani degistirmemek icin.
+        paths = "; ".join(d.FullFileName or d.DisplayName for d in matches)
+        raise LookupError(f"'{name}' adli birden fazla acik dokuman var, tam dosya yolunu verin: {paths}")
+    if matches:
+        return matches[0]
     raise LookupError(f"'{name}' adli acik bir dokuman bulunamadi.")
 
 
@@ -146,6 +155,13 @@ def get_assembly_component_def(doc):
         )
     asm_doc = CastTo(doc, "AssemblyDocument")
     return asm_doc.ComponentDefinition
+
+
+def get_model_component_def(doc):
+    """Part veya Assembly dokumaninin ComponentDefinition'ini dondurur."""
+    if doc.DocumentType == constants.kAssemblyDocumentObject:
+        return get_assembly_component_def(doc)
+    return get_part_component_def(doc)
 
 
 def get_drawing_document(doc):

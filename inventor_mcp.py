@@ -19,6 +19,7 @@ from inventor.tools import (
     feature_tools,
     geometry_tools,
     joint_tools,
+    material_tools,
     parameter_tools,
     property_tools,
     script_tools,
@@ -35,6 +36,7 @@ sketch3d_tools.register(mcp)
 feature_tools.register(mcp)
 parameter_tools.register(mcp)
 property_tools.register(mcp)
+material_tools.register(mcp)
 geometry_tools.register(mcp)
 assembly_tools.register(mcp)
 joint_tools.register(mcp)
