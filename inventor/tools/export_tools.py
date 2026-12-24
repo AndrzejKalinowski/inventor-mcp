@@ -118,6 +118,11 @@ def register(mcp):
             if fmt == "dwg":
                 options.SetValue("Export_Acad_IniFile", _dwg_ini(app))
             translator.SaveCopyAs(document, context, options, data_medium)
+            if fmt == "stl" and not _written_files(path, started):
+                # Secenekler kullanicinin son STL ayarlarindan gelir; 'Custom' cozunurluk
+                # bazi parcalarda hata vermeden hic dosya yazmaz. High (0) ile tekrar dene.
+                options.SetValue("Resolution", 0)
+                translator.SaveCopyAs(document, context, options, data_medium)
         finally:
             app.SilentOperation = previous_silent
 
